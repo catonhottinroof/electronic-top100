@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Electronic Top 100</title>
+<style>
+  body { margin:0; background:#0e0e14; color:#eee; font-family:system-ui,sans-serif; padding-bottom:300px; }
+  header { position:sticky; top:0; background:#0e0e14; padding:12px 16px; display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  h1 { font-size:18px; margin:0 auto 0 0; }
+  select, button { background:#22222e; color:#eee; border:0; border-radius:8px; padding:8px 12px; font-size:14px; cursor:pointer; }
+  #status { padding:0 16px; color:#aaa; }
+  ol { list-style:none; margin:0; padding:0 8px; }
+  li button { display:flex; gap:12px; align-items:center; width:100%; text-align:left; background:none; }
+  li button:hover { background:#1c1c28; }
+  li.on button { background:#34244f; }
+  li img { width:48px; height:48px; border-radius:6px; }
+  .rank { width:28px; color:#888; }
+  .artist { display:block; color:#999; font-size:13px; }
+  footer { position:fixed; bottom:0; left:0; right:0; background:#17171f; padding:10px 16px; }
+  #controls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:8px; }
+  #now { margin-right:auto; }
+  audio { width:100%; }
+  li { display:flex; align-items:center; }
+  li button.clip { width:auto; flex:none; background:#22222e; font-size:12px; }
+  #embed iframe, #embed { width:100%; height:200px; }
+  a { color:#b79cff; }
+  dialog { background:#17171f; color:#eee; border:1px solid #444; border-radius:12px; max-width:420px; }
+  dialog input { width:100%; box-sizing:border-box; padding:8px; margin:8px 0; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Electronic Top 100</h1>
+  <select id="country" aria-label="Country"></select>
+  <select id="genre" aria-label="Genre">
+    <option value="7">Electronic</option>
+    <option value="17">Dance</option>
+  </select>
+  <button id="settings">Play in app</button>
+</header>
+<p id="status" role="status"></p>
+<ol id="list"></ol>
+<footer>
+  <div id="controls">
+    <span id="now">Pick a song</span>
+    <button id="prev">Previous</button>
+    <button id="next">Next</button>
+    <a id="search" target="youtube" hidden>Find on YouTube</a>
+  </div>
+  <audio id="audio" controls hidden></audio>
+  <div id="embed" hidden><div id="player"></div></div>
+</footer>
+<dialog id="dialog">
+  <form method="dialog">
+    <p>By default, songs open as a YouTube search. To play them inside this page, one after another, paste a free YouTube Data API key from Google Cloud.</p>
+    <p id="filenote" hidden>YouTube blocks its player on pages opened as a file. This works only once the page is on a website or local server.</p>
+    <input id="key" aria-label="YouTube API key" placeholder="YouTube API key" autocomplete="off">
+    <p>The key is kept only in this browser. Google's free limit is about 100 new songs a day; songs already found don't count again.</p>
+    <button value="save">Save</button> <button value="cancel">Cancel</button>
+  </form>
+</dialog>
+<script>
+const COUNTRIES = {us:'United States',gb:'United Kingdom',ca:'Canada',au:'Australia',de:'Germany',fr:'France',nl:'Netherlands',be:'Belgium',es:'Spain',it:'Italy',pt:'Portugal',ie:'Ireland',ch:'Switzerland',at:'Austria',se:'Sweden',no:'Norway',dk:'Denmark',fi:'Finland',pl:'Poland',jp:'Japan',in:'India',br:'Brazil',mx:'Mexico',ar:'Argentina',cl:'Chile',co:'Colombia',za:'South Africa',ae:'United Arab Emirates',tr:'Turkey',nz:'New Zealand'};
+const $ = id => document.getElementById(id);
+let songs = [], current = -1, clipMode = false, request = 0, feedId = 0, playId = 0, player, playerReady;
+const read = k => { try { return localStorage.getItem(k); } catch { return null; } };
+const store = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+
+for (const [code, name] of Object.entries(COUNTRIES)) $('country').add(new Option(name, code));
+
+function parse(entry) {
+  const links = [].concat(entry.link || []).map(l => l.attributes);
+  return {
+    title: entry['im:name'].label,
+    artist: entry['im:artist'].label,
+    art: entry['im:image'].at(-1).label,
+    preview: links.find(a => a.rel === 'enclosure')?.href
+  };
+}
+
+// Apple's feed has no CORS headers, so it is loaded as a script with a callback.
+function feed(url) {
+  return new Promise((resolve, reject) => {
+    const name = 'chart' + (++feedId), tag = document.createElement('script');
+    const finish = (fn, value) => { clearTimeout(timer); window[name] = () => {}; tag.remove(); fn(value); };
+    const timer = setTimeout(() => finish(reject, new Error('timed out')), 20000);
+    window[name] = data => finish(resolve, data);
+    tag.onerror = () => finish(reject, new Error('network error'));
+    tag.src = `${url}?callback=${name}`;
+    document.head.append(tag);
+  });
+}
+
+async function load() {
+  const mine = ++request;
+  const cc = $('country').value, genre = $('genre').value;
+  store('country', cc);
+  $('status').textContent = 'Loading chart…';
+  $('list').replaceChildren();
+  songs = []; current = -1;
+  try {
+    const data = await feed(`https://itunes.apple.com/${cc}/rss/topsongs/limit=100/genre=${genre}/json`);
+    if (mine !== request) return;
+    songs = [].concat(data.feed.entry || []).map(parse);
+    $('status').textContent = songs.length ? `${songs.length} songs, ranked by iTunes Store sales` : 'Apple has no chart for this country and genre.';
+    songs.forEach(addRow);
+  } catch (err) {
+    if (mine === request) $('status').textContent = `Could not load the chart (${err.message}). Check your connection and reload the page.`;
+  }
+}
+
+function addRow(song, i) {
+  const li = document.createElement('li'), b = document.createElement('button');
+  const rank = document.createElement('span'), img = document.createElement('img'), text = document.createElement('span'), artist = document.createElement('span');
+  rank.className = 'rank'; rank.textContent = i + 1;
+  img.src = song.art; img.alt = ''; img.loading = 'lazy';
+  artist.className = 'artist'; artist.textContent = song.artist;
+  text.append(song.title, artist);
+  b.append(rank, img, text);
+  b.onclick = () => play(i);
+  li.append(b);
+  if (song.preview) {
+    const clip = document.createElement('button');
+    clip.className = 'clip'; clip.textContent = '30s clip';
+    clip.onclick = () => playClip(i);
+    li.append(clip);
+  }
+  $('list').append(li);
+}
+
+const searchUrl = song => 'https://www.youtube.com/results?search_query=' + encodeURIComponent(`${song.artist} ${song.title}`);
+const inApp = () => location.protocol !== 'file:' && !!read('key');
+
+function select(i) {
+  current = i; clipMode = false; playId++;
+  const song = songs[i];
+  [...$('list').children].forEach((li, n) => li.classList.toggle('on', n === i));
+  $('now').textContent = `${i + 1}. ${song.title} – ${song.artist}`;
+  $('search').href = searchUrl(song); $('search').hidden = false;
+  $('audio').pause(); $('audio').hidden = true;
+  $('embed').hidden = true;
+  if (player?.pauseVideo) player.pauseVideo();
+  return song;
+}
+
+function playClip(i) {
+  if (!songs[i]) return;
+  const song = select(i);
+  clipMode = true;
+  if (!song.preview) return;
+  $('audio').hidden = false;
+  $('audio').src = song.preview;
+  $('audio').play().catch(() => {});
+}
+
+async function play(i) {
+  if (!songs[i]) return;
+  const song = select(i), mine = playId;
+  if (!inApp()) { window.open(searchUrl(song), 'youtube'); return; }
+  try {
+    const id = await findVideo(song);
+    if (mine !== playId) return;
+    if (!id) { $('now').textContent += ' (not found on YouTube)'; return; }
+    await loadPlayer();
+    if (mine !== playId) return;
+    $('embed').hidden = false;
+    player.loadVideoById(id);
+  } catch (err) {
+    if (mine === playId) $('now').textContent += ` (YouTube: ${err.message})`;
+  }
+}
+
+async function findVideo(song) {
+  const cacheKey = 'yt:' + song.artist + '|' + song.title;
+  const saved = read(cacheKey);
+  if (saved) return saved;
+  const query = new URLSearchParams({ part: 'snippet', type: 'video', videoEmbeddable: 'true', maxResults: 1, q: `${song.artist} ${song.title}`, key: read('key') });
+  const res = await fetch('https://www.googleapis.com/youtube/v3/search?' + query);
+  const data = await res.json();
+  if (!res.ok) throw new Error(res.status === 403 ? 'daily limit reached or key not allowed' : 'key or search rejected');
+  const id = data.items?.[0]?.id.videoId;
+  if (id) store(cacheKey, id);
+  return id;
+}
+
+function loadPlayer() {
+  return playerReady ??= new Promise((resolve, reject) => {
+    window.onYouTubeIframeAPIReady = () => {
+      player = new YT.Player('player', {
+        height: '200', width: '100%',
+        events: {
+          onReady: resolve,
+          onStateChange: e => { if (e.data === YT.PlayerState.ENDED) play(current + 1); },
+          onError: () => { $('now').textContent += ' (can\'t play here, use Find on YouTube)'; }
+        }
+      });
+    };
+    const tag = document.createElement('script');
+    tag.src = 'https://www.youtube.com/iframe_api';
+    tag.onerror = () => { playerReady = null; reject(new Error('player did not load')); };
+    document.head.append(tag);
+  });
+}
+
+const step = n => (clipMode ? playClip : play)(current + n);
+$('audio').onended = () => step(1);
+$('prev').onclick = () => step(-1);
+$('next').onclick = () => step(1);
+$('settings').onclick = () => {
+  $('key').value = read('key') || '';
+  $('filenote').hidden = location.protocol !== 'file:';
+  $('dialog').returnValue = '';
+  $('dialog').showModal();
+};
+$('dialog').onclose = () => { if ($('dialog').returnValue === 'save') store('key', $('key').value.trim()); };
+$('country').onchange = $('genre').onchange = load;
+if (COUNTRIES[read('country')]) $('country').value = read('country');
+load();
+</script>
+</body>
+</html>
